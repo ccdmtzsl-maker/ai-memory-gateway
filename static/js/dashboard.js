@@ -1349,6 +1349,8 @@ async function previewMemoryPalaceFromSelectedConversations() {
 }
 function renderConvMemoryPalacePreview(groups) {
     const p = convMpPanel();
+    // 用户可能在请求进行中点了「关闭」：结果回来时重新显示面板，否则会渲染进隐藏的面板里
+    p.style.display = '';
     p.textContent = '';
     _convMemoryPalacePreviewItems = [];
 
@@ -1410,6 +1412,7 @@ function renderConvMemoryPalacePreview(groups) {
             const label = document.createElement('label');
             label.style.cssText = 'display:block;margin:8px 0;padding:10px;border:1px solid var(--border);border-radius:8px;';
             if (item.type === 'unpin') label.style.background = 'rgba(250,204,21,.08)';
+            if (item.type === 'skip_mark') label.style.background = 'rgba(148,163,184,.10)';
             const cb = document.createElement('input');
             cb.type = 'checkbox';
             cb.className = 'conv-mp-preview-check';
@@ -1418,7 +1421,15 @@ function renderConvMemoryPalacePreview(groups) {
             label.appendChild(cb);
             label.appendChild(document.createTextNode(' '));
 
-            if (item.type === 'unpin') {
+            if (item.type === 'skip_mark') {
+                const b = document.createElement('b');
+                b.textContent = '🫧 标记为已提取（模型判定无需提取）';
+                label.appendChild(b);
+                const content = document.createElement('div');
+                content.style.cssText = 'margin-top:6px;font-size:13px;color:var(--text-muted);';
+                content.textContent = item.content || '';
+                label.appendChild(content);
+            } else if (item.type === 'unpin') {
                 const b = document.createElement('b');
                 b.textContent = '📌 摘除便利贴';
                 label.appendChild(b);

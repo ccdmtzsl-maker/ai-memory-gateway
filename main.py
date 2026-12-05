@@ -11779,11 +11779,15 @@ async def preview_memory_palace_extraction_for_session(session_id: str, characte
     pinned_refs = await get_active_memory_palace_pin_refs(character_id)
     raw_items, unpin_ids, related_refs, corrections, model_skipped = await call_memory_palace_extractor(messages_text, character_id=character_id, source_messages=rows, return_skip=True)
     if model_skipped:
-        # 模型返回空数组 []：预览阶段直接判定本轮完成（没有可导入条目，否则游标永远推不动）
-        max_message_id = max(source_message_ids)
-        marked_count = await mark_memory_palace_messages_extracted(source_message_ids, session_id, character_id=character_id, source="manual_preview")
-        await save_memory_palace_extraction_cursor(session_id, max_message_id, character_id=character_id, last_source="manual_preview")
-        return {"session_id": session_id, "status": "skipped", "message": f"模型返回空数组 []，判定本轮无需提取，已标记 {len(rows)} 条消息", "cursor": max_message_id, "message_count": len(rows), "marked": marked_count, "items": []}
+        # 模型返回空数组 []：预览阶段不写库，只给一条「标记为已提取」的候选项。
+        # 用户勾选并导入后才标记消息、推进游标；不勾就什么都不动，下次还能重新提取。
+        skip_item = {
+            "type": "skip_mark",
+            "content": f"模型返回空数组 []，判定这 {len(rows)} 条消息无需提取。导入后标记为已提取，下次不再送这批消息。",
+            "session_id": session_id,
+            "source_message_ids": source_message_ids,
+        }
+        return {"session_id": session_id, "status": "ok", "model_skipped": True, "message": f"模型返回空数组 []，判定本轮无需提取（{len(rows)} 条消息，尚未标记）", "cursor": last_id, "message_count": len(rows), "source_message_ids": source_message_ids, "raw_count": 0, "memory_count": 0, "items": [skip_item]}
     normalized = [_normalize_memory_palace_item(x) for x in raw_items]
     normalized = [x for x in normalized if x]
     related_ref_ids = [str(r.get("id")) for r in (related_refs or []) if r.get("id")]
@@ -11799,10 +11803,17 @@ async def import_memory_palace_preview_items(items: list, character_id: str = "d
     embedded_count = 0
     unpin_ids = []
     corrections = []
+    skip_mark_sessions = set()
     for item in items or []:
         if not isinstance(item, dict):
             continue
         item_type = item.get("type") or "memory"
+        if item_type == "skip_mark":
+            # 模型判定无需提取的那批消息：不建节点，只在下面标记消息、推进游标
+            sid = str(item.get("session_id") or "").strip()
+            if sid:
+                skip_mark_sessions.add(sid)
+            continue
         if item_type == "unpin":
             uid = str(item.get("unpin_id") or "").strip()
             if uid:
@@ -11867,7 +11878,7 @@ async def import_memory_palace_preview_items(items: list, character_id: str = "d
     for sid, mids in collect_memory_palace_source_message_ids(items).items():
         try:
             marked_count += await mark_memory_palace_messages_extracted(mids, sid, character_id=character_id, source="manual_preview")
-            if mids and (created or unpinned_count):
+            if mids and (created or unpinned_count or sid in skip_mark_sessions):
                 await save_memory_palace_extraction_cursor(sid, max(mids), character_id=character_id, last_source="manual_preview")
         except Exception as e:
             print(f"⚠️ 记忆宫殿预览导入标记已提取失败 session={sid}: {e}")

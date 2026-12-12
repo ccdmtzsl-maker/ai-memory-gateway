@@ -170,6 +170,12 @@ CACHE_PARTITION_WINDOW = int(os.getenv("CACHE_PARTITION_WINDOW", "30"))  # 时�
 CACHE_PARTITION_KEEP_A_TOOLS = os.getenv("CACHE_PARTITION_KEEP_A_TOOLS", "false").lower() == "true"  # A区是否保留tool/tool_calls
 SPARSE_TIMESTAMP_ENABLED = os.getenv("SPARSE_TIMESTAMP_ENABLED", "false").lower() == "true"  # A区无附件消息按间隔稀疏打时间戳
 PARTITION_SESSION_ID = os.getenv("PARTITION_SESSION_ID", "")
+# 语音通话：几轮电话折算成 1 轮打字（自动总结/轮转计数用）。1 = 不打折。
+VOICE_ROUNDS_PER_TEXT_ROUND = max(1, int(os.getenv("VOICE_ROUNDS_PER_TEXT_ROUND", "3") or 3))
+# 通话中暂停轮转；B 区折算轮数达到 Y 的这个倍数时仍然轮转，防止超长通话撑爆上下文。
+VOICE_ROTATE_HARD_CAP_MULT = 3
+# 超过这么多分钟没有电话请求，就当作已经挂断。
+VOICE_CALL_IDLE_TIMEOUT_MIN = 10
 TOOL_CHAIN_DEBUG = os.getenv("TOOL_CHAIN_DEBUG", "false").lower() == "true"  # 工具链结构诊断日志
 
 def get_active_session_id() -> str:
@@ -2850,7 +2856,7 @@ async def _mp_should_skip_recall(query: str, recent_messages=None) -> bool:
 
 async def format_memory_palace_for_prompt(limit: int = 5, room: str = None, query: str = "", character_id: str = "default", recent_messages=None, touch_access: bool = True, session_id: str = "") -> str:
     # 调试接口等不记访问的调用：照旧直接查，不读也不写沿用记录
-    if not touch_access:
+    if not touch_access or _VOICE_CALL_CTX.get():
         return await _format_memory_palace_for_prompt_uncached(
             limit=limit, room=room, query=query, character_id=character_id,
             recent_messages=recent_messages, touch_access=touch_access, session_id=session_id)
@@ -2909,6 +2915,9 @@ def log_upstream_cache_usage(usage, label: str) -> None:
 async def _format_memory_palace_for_prompt_uncached(limit: int = 5, room: str = None, query: str = "", character_id: str = "default", recent_messages=None, touch_access: bool = True, session_id: str = "") -> str:
     # 调试接口（touch_access=False）不受跳过词表影响
     skip_recall = await _mp_should_skip_recall(query, recent_messages) if touch_access else False
+    if touch_access and _VOICE_CALL_CTX.get():
+        skip_recall = True
+        print("📞 [记忆宫殿] 语音通话中：不检索记忆，只注入便利贴")
     if skip_recall:
         print("🔕 [记忆宫殿] 用户消息命中跳过词表：本轮不检索记忆，只注入便利贴")
     rows, pinned_count = await retrieve_memory_palace_rows_for_prompt(query=query, limit=limit, room=room, character_id=character_id, recent_messages=recent_messages, touch_access=touch_access, skip_recall=skip_recall)
@@ -4241,6 +4250,324 @@ def _content_plain_text(content) -> str:
     return str(content or "")
 
 
+# ============================================================
+# 语音通话（voice call）
+# 前端连上时调 /api/voice/call/start 拿 call_id，之后每轮请求带 X-Call-ID，挂断时调 /end。
+# 电话里的消息在 conversations.metadata 里记 voice_call_id；
+# 「电话开始/结束」提示只在组装历史时现拼，不存成消息。
+# ============================================================
+
+_VOICE_CALL_CTX = contextvars.ContextVar("voice_call_ctx", default=None)
+_VOICE_TABLE_READY = [False]
+_VOICE_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_VOICE_CONTROL_TAG_RE = re.compile(r"\[\[\s*(?:hangup|stay|wait)\s*\]\]", re.I)
+_VOICE_START_MARK = "（电话开始）\n"
+
+_VOICE_CALL_RULES = """[现在是实时语音电话]
+你写的每个字都会被念出来，所以照说话的样子写。
+- 接住对方刚说的话。通常一两句短话；对方要你解释时才说长。
+- 第一句短而有内容，对方在等你出声。别每句都用"嗯""唔"开头，也别先复述对方的话。
+- 不写 markdown、列表、链接、代码或表情，也不写动作描写和星号。需要长内容就说稍后发过去，电话里只说要点。
+- 跟着气氛走：逗你时轻松，认真时专注，难过时柔和稳住。
+- 偶尔带一点你自己的念头、小情绪或玩笑，不用每轮都问问题。
+- 你拿到的是语音转的字，没有原始语气，不能说自己听出了哭或笑；转写可能有错，关键词不清楚就短问一句。
+- 挂电话：默认不挂。只有对方明确、认真地要结束通话（比如"我得走了""晚安拜拜"），道别后在最后单独一行写 [[hangup]]；"那你挂吧"这种玩笑不算。对方要你别挂，或者情绪不好时，在最后单独一行写 [[stay]]。这些标记不会被念出来。"""
+
+
+async def _voice_ensure_table():
+    if _VOICE_TABLE_READY[0]:
+        return
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS voice_calls (
+                call_id         TEXT PRIMARY KEY,
+                session_id      TEXT NOT NULL,
+                started_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_active_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                ended_at        TIMESTAMPTZ
+            )
+        """)
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_voice_calls_session ON voice_calls (session_id, started_at)")
+    _VOICE_TABLE_READY[0] = True
+
+
+def _voice_effective_session_id(session_id: str = "") -> str:
+    """和主对话接口同一个口径：分区模式下以当前活跃对话线为准。"""
+    if CACHE_PARTITION_ENABLED and get_active_session_id():
+        return get_active_session_id()
+    return str(session_id or get_active_session_id() or "default")
+
+
+async def _voice_close_idle_calls(conn, session_id: str = None):
+    """超时没请求的通话当作已挂断；结束时间取最后一次电话请求的时间，只写一次。"""
+    sql = f"""
+        UPDATE voice_calls SET ended_at = last_active_at
+        WHERE ended_at IS NULL AND last_active_at < NOW() - INTERVAL '{int(VOICE_CALL_IDLE_TIMEOUT_MIN)} minutes'
+    """
+    if session_id:
+        return await conn.fetch(sql + " AND session_id = $1 RETURNING call_id, session_id", session_id)
+    return await conn.fetch(sql + " RETURNING call_id, session_id")
+
+
+async def voice_start_call(session_id: str = "") -> dict:
+    await _voice_ensure_table()
+    sid = _voice_effective_session_id(session_id)
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await _voice_close_idle_calls(conn, sid)
+        row = await conn.fetchrow(
+            "SELECT call_id, session_id FROM voice_calls WHERE session_id = $1 AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1",
+            sid,
+        )
+        if row:
+            # 重复连上：返回还开着的那通，不新建
+            await conn.execute("UPDATE voice_calls SET last_active_at = NOW() WHERE call_id = $1", row["call_id"])
+            return {"call_id": row["call_id"], "session_id": row["session_id"], "reused": True}
+        call_id = "call_" + uuid.uuid4().hex
+        await conn.execute("INSERT INTO voice_calls (call_id, session_id) VALUES ($1, $2)", call_id, sid)
+    return {"call_id": call_id, "session_id": sid, "reused": False}
+
+
+async def voice_end_call(call_id: str) -> dict:
+    """挂断。已经挂断的再收到通知直接忽略（结束时间以第一次为准）。"""
+    await _voice_ensure_table()
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT call_id, session_id, ended_at FROM voice_calls WHERE call_id = $1", call_id)
+        if not row:
+            return {"ok": False, "error": "unknown call_id"}
+        if row["ended_at"] is not None:
+            return {"ok": True, "session_id": row["session_id"], "already_ended": True}
+        await conn.execute("UPDATE voice_calls SET ended_at = NOW() WHERE call_id = $1 AND ended_at IS NULL", call_id)
+    return {"ok": True, "session_id": row["session_id"], "already_ended": False}
+
+
+async def voice_resolve_call_for_request(call_id: str, session_id: str) -> tuple:
+    """主对话请求带 X-Call-ID 时调用。返回 (call, error)。
+
+    不认识的 call_id（连上通知丢了）：自动补建一条；已结束或已超时：返回 error，前端重新 start。
+    """
+    await _voice_ensure_table()
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await _voice_close_idle_calls(conn)
+        row = await conn.fetchrow("SELECT call_id, session_id, ended_at FROM voice_calls WHERE call_id = $1", call_id)
+        if row is None:
+            sid = _voice_effective_session_id(session_id)
+            await conn.execute(
+                "INSERT INTO voice_calls (call_id, session_id) VALUES ($1, $2) ON CONFLICT (call_id) DO NOTHING",
+                call_id, sid,
+            )
+            print(f"📞 收到不认识的 call_id，已补建通话记录: {call_id}")
+            return {"call_id": call_id, "session_id": sid}, None
+        if row["ended_at"] is not None:
+            return None, "call_ended"
+        await conn.execute("UPDATE voice_calls SET last_active_at = NOW() WHERE call_id = $1", call_id)
+        return {"call_id": row["call_id"], "session_id": row["session_id"]}, None
+
+
+async def voice_close_calls_on_text(session_id: str) -> list:
+    """打字消息到达：这个对话里还开着的通话当作已挂断。"""
+    if not MEMORY_ENABLED:
+        return []
+    try:
+        await _voice_ensure_table()
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("""
+                UPDATE voice_calls SET ended_at = last_active_at
+                WHERE session_id = $1 AND ended_at IS NULL
+                RETURNING call_id
+            """, session_id)
+        ids = [r["call_id"] for r in rows]
+        if ids:
+            print(f"📞 打字消息到达，补记通话结束: {ids}")
+        return ids
+    except Exception as e:
+        print(f"⚠️ 补记通话结束失败: {e}")
+        return []
+
+
+async def voice_session_has_open_call(session_id: str) -> bool:
+    if not MEMORY_ENABLED:
+        return False
+    try:
+        await _voice_ensure_table()
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            await _voice_close_idle_calls(conn, session_id)
+            return bool(await conn.fetchval(
+                "SELECT 1 FROM voice_calls WHERE session_id = $1 AND ended_at IS NULL LIMIT 1", session_id))
+    except Exception as e:
+        print(f"⚠️ 查询通话状态失败: {e}")
+        return False
+
+
+def _voice_call_id_from_meta(meta) -> str:
+    if not meta:
+        return ""
+    if isinstance(meta, str):
+        if "voice_call_id" not in meta:
+            return ""
+        try:
+            meta = json.loads(meta)
+        except Exception:
+            return ""
+    if isinstance(meta, dict):
+        return str(meta.get("voice_call_id") or "")
+    return ""
+
+
+def _voice_merge_meta(meta_str, call_id: str):
+    """给要落库的 metadata 补上 voice_call_id。"""
+    if not call_id:
+        return meta_str
+    meta = {}
+    if meta_str:
+        try:
+            meta = json.loads(meta_str) if isinstance(meta_str, str) else dict(meta_str)
+        except Exception:
+            meta = {}
+    meta["voice_call_id"] = call_id
+    return json.dumps(meta, ensure_ascii=False)
+
+
+def _voice_strip_control_tags(text: str) -> str:
+    if not isinstance(text, str):
+        return text
+    return re.sub(r"\n{3,}", "\n\n", _VOICE_CONTROL_TAG_RE.sub("", text)).strip()
+
+
+def _voice_merge_rounds(rounds: list) -> list:
+    """同一通电话里连续的 N 轮合成 1 个逻辑轮（N = VOICE_ROUNDS_PER_TEXT_ROUND）。
+
+    从每段电话的开头往后切，新轮次只会接在末尾，所以已经切好的分组不会变。
+    """
+    k = max(1, int(VOICE_ROUNDS_PER_TEXT_ROUND or 1))
+    if k <= 1:
+        return rounds
+    out, buf, buf_call = [], [], None
+
+    def _flush():
+        if buf:
+            out.append([m for r in buf for m in r])
+
+    for rnd in rounds:
+        cid = (rnd[0].get("_voice") if rnd and isinstance(rnd[0], dict) else None) or None
+        if cid and cid == buf_call and len(buf) < k:
+            buf.append(rnd)
+            continue
+        _flush()
+        buf, buf_call = [], None
+        if cid:
+            buf, buf_call = [rnd], cid
+        else:
+            out.append(rnd)
+    _flush()
+    return out
+
+
+def _voice_end_mark(call: dict) -> str:
+    try:
+        minutes = int(round((call["ended_at"] - call["started_at"]).total_seconds() / 60))
+    except Exception:
+        minutes = 0
+    dur = "不到 1 分钟" if minutes < 1 else f"约 {minutes} 分钟"
+    return f"（电话结束，通话{dur}。上面是语音转写，句子短、可能有错字；现在回到打字聊天）\n"
+
+
+def _voice_insert_after_ts(content, prefix: str):
+    """把提示插到正文最前面，但放在客户端时间戳之后，不影响后面的时间戳识别。"""
+    if isinstance(content, str):
+        _inner, body = _split_timestamp_prefix(content)
+        head = content[: len(content) - len(body)] if _inner is not None else ""
+        return head + prefix + (body if _inner is not None else content)
+    if isinstance(content, list):
+        blocks = list(content)
+        for i, b in enumerate(blocks):
+            if isinstance(b, dict) and b.get("type") == "text":
+                nb = dict(b)
+                nb["text"] = _voice_insert_after_ts(b.get("text", "") or "", prefix)
+                blocks[i] = nb
+                return blocks
+        blocks.insert(0, {"type": "text", "text": prefix.rstrip()})
+        return blocks
+    return content
+
+
+def _voice_apply_markers(msgs: list, calls: dict) -> list:
+    """按 _voice 标记在通话边界处加「电话开始/结束」提示。返回副本，保留 _voice 供计数用。
+
+    提示只由已存的数据算出（通话起止时间只写一次），同一段历史每次拼出来都一样，不破坏前缀缓存。
+    """
+    out = []
+    prev_call = None
+    pending = ""
+    for m in msgs:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            out.append(m)
+            continue
+        cid = m.get("_voice") or None
+        if cid != prev_call:
+            if prev_call:
+                info = calls.get(prev_call)
+                if info and info.get("ended_at") is not None:
+                    pending += _voice_end_mark(info)
+            if cid:
+                pending += _VOICE_START_MARK
+            prev_call = cid
+        content = m.get("content")
+        if pending and (isinstance(content, list) or (isinstance(content, str) and content.strip())):
+            m = dict(m)
+            m["content"] = _voice_insert_after_ts(content, pending)
+            pending = ""
+        out.append(m)
+    return out
+
+
+async def _voice_load_calls(call_ids) -> dict:
+    ids = sorted({c for c in call_ids if c})
+    if not ids:
+        return {}
+    try:
+        await _voice_ensure_table()
+        pool = await get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT call_id, started_at, ended_at FROM voice_calls WHERE call_id = ANY($1::text[])", ids)
+        return {r["call_id"]: dict(r) for r in rows}
+    except Exception as e:
+        print(f"⚠️ 读取通话记录失败: {e}")
+        return {}
+
+
+async def _voice_prepare_messages(msgs: list, current_call_id: str = "") -> list:
+    """给历史加通话提示。current_call_id：本轮是电话时，把最后一条 user 也算进这通电话。"""
+    msgs = [dict(m) if isinstance(m, dict) else m for m in msgs]
+    if current_call_id:
+        for i in range(len(msgs) - 1, -1, -1):
+            if isinstance(msgs[i], dict) and msgs[i].get("role") == "user":
+                msgs[i]["_voice"] = current_call_id
+                break
+    ids = [m.get("_voice") for m in msgs if isinstance(m, dict) and m.get("_voice")]
+    if not ids:
+        return msgs
+    calls = await _voice_load_calls(ids)
+    return _voice_apply_markers(msgs, calls)
+
+
+def _should_rotate_voice_aware(b_rounds_count: int, X: int, a_msgs: list, call_open: bool) -> bool:
+    """通话进行中不轮转（不动历史开头、不额外调模型），超长通话到硬上限才照常轮转。"""
+    if call_open and b_rounds_count < VOICE_ROTATE_HARD_CAP_MULT * _partition_b_limit(X):
+        return False
+    return _should_rotate(b_rounds_count, X, a_msgs)
+
+
 def group_by_rounds(history: list) -> list:
     """
     按逻辑轮分组：每个user消息开始一轮，到下一个user前结束。
@@ -4458,8 +4785,9 @@ async def build_partitioned_messages(
     
 
     # 按逻辑轮分组（解决tool消息导致的轮计数错乱）
-    rounds = group_by_rounds(history)
+    rounds = _voice_merge_rounds(group_by_rounds(history))
     total_rounds = len(rounds)
+    _voice_call_open = await voice_session_has_open_call(session_id)
     
     # 调用方已经读过分区状态（取历史就是按它的边界取的），直接沿用那份，
     # 省一次数据库往返，也保证「取历史的边界」和「组装用的状态」是同一份。
@@ -4500,7 +4828,7 @@ async def build_partitioned_messages(
     retained_audit_before = None
     retained_audit_captured = []
     max_rotations = CACHE_MAX_ROTATIONS if CACHE_PARTITION_TRIGGER == "time" else 999
-    while _should_rotate(b_rounds_count, X, a_msgs) and rotation_count < max_rotations:
+    while _should_rotate_voice_aware(b_rounds_count, X, a_msgs, _voice_call_open) and rotation_count < max_rotations:
         rotation_count += 1
         trigger_info = f"B区{b_rounds_count}轮 >= Y={_partition_b_limit(X)}（A区X={X}）" if CACHE_PARTITION_TRIGGER != "time" else f"A区首条消息超出{CACHE_PARTITION_WINDOW}分钟窗口"
         print(f"🔄 轮转#{rotation_count}: session={session_id}, {trigger_info}")
@@ -4838,14 +5166,21 @@ async def _fetch_partition_extract_messages_range(
     pool = await get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT id, session_id, role, content, created_at
+            SELECT id, session_id, role, content, created_at, metadata
             FROM conversations
             WHERE session_id = $1 AND id > $2 AND id <= $3
               AND content IS NOT NULL AND content <> ''
             ORDER BY id DESC
             LIMIT $4
         """, session_id, after_id, through_id, max(1, int(limit or 120)))
-    return [dict(r) for r in reversed(rows)]
+    out = []
+    for r in reversed(rows):
+        d = dict(r)
+        d["_voice"] = _voice_call_id_from_meta(d.pop("metadata", None))
+        out.append(d)
+    if any(d.get("_voice") for d in out):
+        out = await _voice_prepare_messages(out)
+    return out
 
 
 async def _run_partition_auto_extract_after_response_locked(session_id: str, character_id: str = "default"):
@@ -4866,21 +5201,23 @@ async def _run_partition_auto_extract_after_response_locked(session_id: str, cha
                 msg = db_row_to_message(row)
                 msg['created_at'] = row.get('created_at')
                 msg['id'] = row.get('id')
+                msg['_voice'] = _voice_call_id_from_meta(row.get('metadata'))
                 active_msgs.append(msg)
         else:
             pool = await get_pool()
             async with pool.acquire() as conn:
                 rows = await conn.fetch("""
-                    SELECT id, role, created_at
+                    SELECT id, role, created_at, metadata
                     FROM conversations
                     WHERE session_id = $1 AND id > $2
                     ORDER BY created_at ASC, id ASC
                     LIMIT 10000
                 """, session_id, boundary_id)
-            active_msgs = [{"id": r['id'], "role": r['role'], "created_at": r['created_at'], "content": ""} for r in rows]
+            active_msgs = [{"id": r['id'], "role": r['role'], "created_at": r['created_at'], "content": "", "_voice": _voice_call_id_from_meta(r['metadata'])} for r in rows]
 
         non_system = [m for m in active_msgs if m.get('role') not in ('system', 'developer')]
-        rounds = group_by_rounds(non_system)
+        rounds = _voice_merge_rounds(group_by_rounds(non_system))
+        _voice_call_open = await voice_session_has_open_call(session_id)
 
         if not CACHE_PARTITION_KEEP_A_TOOLS:
             if retained_tool_chains or keep_was_enabled:
@@ -4902,7 +5239,7 @@ async def _run_partition_auto_extract_after_response_locked(session_id: str, cha
         retained_audit_captured = []
         max_rotations = CACHE_MAX_ROTATIONS if CACHE_PARTITION_TRIGGER == "time" else 999
 
-        while _should_rotate(b_rounds_count, X, a_msgs) and rotation_count < max_rotations:
+        while _should_rotate_voice_aware(b_rounds_count, X, a_msgs, _voice_call_open) and rotation_count < max_rotations:
             rotation_count += 1
             trigger_info = f"B区{b_rounds_count}轮 >= Y={_partition_b_limit(X)}（A区X={X}）" if CACHE_PARTITION_TRIGGER != "time" else f"A区首条消息超出{CACHE_PARTITION_WINDOW}分钟窗口"
             log_memory_palace_auto_extract("run", f"🧠 回复后分区轮转推进缓存边界：session={session_id}, {trigger_info}, 当前A区{len(a_msgs)}条", session_id=session_id)
@@ -5071,7 +5408,7 @@ async def build_user_log_content(user_msg: str, original_messages: list, session
     return json.dumps(stored_items, ensure_ascii=False), True
 
 
-async def process_memories_background(session_id: str, user_msg: str, assistant_msg: str, model: str, context_messages: list = None, skip_conversation_log: bool = False, tool_messages: list = None, assistant_tool_calls: list = None, assistant_reasoning: str = None, is_auto_trigger: bool = False):
+async def process_memories_background(session_id: str, user_msg: str, assistant_msg: str, model: str, context_messages: list = None, skip_conversation_log: bool = False, tool_messages: list = None, assistant_tool_calls: list = None, assistant_reasoning: str = None, is_auto_trigger: bool = False, voice_call_id: str = ""):
     """
     后台异步：存储对话记录（不阻塞主流程）。
     
@@ -5106,6 +5443,19 @@ async def process_memories_background(session_id: str, user_msg: str, assistant_
         )
         if skip_conversation_log:
             print(f"⏭️  跳过对话存储（辅助请求）")
+        elif voice_call_id:
+            # 语音通话：控制标记不进库；回复只有 [[wait]] 这类标记的一轮，user 和 assistant 都不存
+            voice_ast = _voice_strip_control_tags(assistant_msg or "")
+            if not voice_ast and _VOICE_CONTROL_TAG_RE.search(assistant_msg or ""):
+                print("📞 电话：模型回了 [[wait]] 等控制标记，本轮不存")
+            elif voice_ast or assistant_tool_calls:
+                ast_meta_dict = {"voice_call_id": voice_call_id}
+                if assistant_reasoning:
+                    ast_meta_dict["reasoning_content"] = assistant_reasoning
+                if not is_auto_trigger and clean_user_msg:
+                    await save_message(session_id, "user", clean_user_msg, model, metadata=_voice_merge_meta(None, voice_call_id))
+                await save_message(session_id, "assistant", voice_ast, model, metadata=json.dumps(ast_meta_dict, ensure_ascii=False))
+                print("📞 电话：已存 " + ("assistant" if is_auto_trigger else "user + assistant"))
         elif tool_messages:
             # 工具结果轮次：存tool消息 + assistant回复（user消息在之前的轮次已存过）
             # 构建客户端短id→DB原始长id映射：按最近未满足的 assistant(tool_calls) 顺序配对
@@ -5196,6 +5546,81 @@ async def process_memories_background(session_id: str, user_msg: str, assistant_
 # API 接口
 # ============================================================
 
+async def _voice_build_nonpartition_messages(session_id: str, user_msg: dict, limit: int = 40) -> list:
+    """非分区模式的电话请求：人设 + 最近 limit 条历史（去掉工具链）+ 本轮 user。"""
+    history = []
+    if MEMORY_ENABLED:
+        try:
+            pool = await get_pool()
+            async with pool.acquire() as conn:
+                rows = await conn.fetch("""
+                    SELECT id, role, content, metadata, created_at FROM conversations
+                    WHERE session_id = $1 AND role IN ('user', 'assistant')
+                    ORDER BY created_at DESC, id DESC LIMIT $2
+                """, session_id, int(limit))
+            for r in reversed(rows):
+                d = dict(r)
+                msg = db_row_to_message(d)
+                if msg.get("role") not in ("user", "assistant") or msg.get("tool_calls"):
+                    continue
+                if not _content_plain_text(msg.get("content")).strip():
+                    continue
+                msg = {"role": msg["role"], "content": msg.get("content"), "_voice": _voice_call_id_from_meta(d.get("metadata"))}
+                history.append(msg)
+        except Exception as e:
+            print(f"⚠️ 电话：读取最近历史失败: {e}")
+    cur = {"role": "user", "content": user_msg.get("content", "")}
+    merged = await _voice_prepare_messages(history + [cur], current_call_id=_VOICE_CALL_CTX.get() or "")
+    for m in merged:
+        m.pop("_voice", None)
+    out = [{"role": "system", "content": SYSTEM_PROMPT}] if SYSTEM_PROMPT else []
+    return out + merged
+
+
+@app.post("/api/voice/call/start")
+async def api_voice_call_start(request: Request):
+    """前端连上电话时调用。返回 call_id，之后每轮请求放在 X-Call-ID 里。"""
+    if not MEMORY_ENABLED:
+        return JSONResponse(status_code=400, content={"error": "记忆系统未开启，无法记录通话"})
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    sid = str(data.get("session_id") or request.headers.get("X-Session-ID") or "").strip()
+    try:
+        result = await voice_start_call(sid)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"创建通话失败: {e}"})
+    add_dashboard_log("info", f"📞 电话接通 call_id={result['call_id']}" + ("（沿用未挂断的通话）" if result.get("reused") else ""), category="chat", session_id=result["session_id"])
+    return {"call_id": result["call_id"], "session_id": result["session_id"]}
+
+
+@app.post("/api/voice/call/end")
+async def api_voice_call_end(request: Request):
+    """前端挂断时调用。可重复调用；挂断后在后台补做轮转和记忆提取。"""
+    if not MEMORY_ENABLED:
+        return JSONResponse(status_code=400, content={"error": "记忆系统未开启"})
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    call_id = str((data or {}).get("call_id") or request.headers.get("X-Call-ID") or "").strip() if isinstance(data, dict) else ""
+    if not call_id or not _VOICE_CALL_ID_RE.match(call_id):
+        return JSONResponse(status_code=400, content={"error": "缺少或无效的 call_id"})
+    try:
+        result = await voice_end_call(call_id)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": f"挂断失败: {e}"})
+    if not result.get("ok"):
+        return JSONResponse(status_code=404, content={"error": result.get("error")})
+    if not result.get("already_ended"):
+        add_dashboard_log("info", f"📞 电话挂断 call_id={call_id}", category="chat", session_id=result["session_id"])
+        asyncio.create_task(run_partition_auto_extract_after_response(result["session_id"]))
+    return {"ok": True, "already_ended": bool(result.get("already_ended"))}
+
+
 @app.get("/healthz")
 @app.head("/healthz")
 async def healthz():
@@ -5244,6 +5669,21 @@ async def chat_completions(request: Request):
     messages = body.get("messages", [])
     messages, _incoming_xml_tool_converted = _normalize_incoming_xml_tool_messages(messages)
     body["messages"] = messages
+
+    # ---------- 语音通话请求 ----------
+    # 带 X-Call-ID 的是电话：只收最后一条 user，不带工具；历史、人设、打电话规则由网关补。
+    voice_call_id = (request.headers.get("X-Call-ID") or "").strip()
+    if voice_call_id:
+        if not _VOICE_CALL_ID_RE.match(voice_call_id):
+            return JSONResponse(status_code=400, content={"error": {"message": "X-Call-ID 格式不对", "type": "bad_call_id"}})
+        _voice_last_user = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"), None)
+        if not _voice_last_user:
+            return JSONResponse(status_code=400, content={"error": {"message": "电话请求里没有 user 消息", "type": "bad_request"}})
+        messages = [_voice_last_user]
+        body["messages"] = messages
+        for _k in ("tools", "tool_choice", "functions", "function_call", "parallel_tool_calls"):
+            body.pop(_k, None)
+    _VOICE_CALL_CTX.set(voice_call_id or None)
 
     # ---------- 入口诊断日志（无条件打印，定位请求是否真的进入网关） ----------
     try:
@@ -5329,6 +5769,16 @@ async def chat_completions(request: Request):
         "default"
     )
     
+    if MEMORY_ENABLED:
+        if voice_call_id:
+            _voice_call, _voice_err = await voice_resolve_call_for_request(voice_call_id, session_id)
+            if _voice_err:
+                return JSONResponse(status_code=409, content={"error": {"message": "这通电话已经结束，请重新调用 /api/voice/call/start", "type": _voice_err}})
+            session_id = _voice_call["session_id"]
+        elif not skip_conversation_log:
+            # 打字消息到达：这个对话里还开着的电话当作已挂断（挂断通知丢了时的兜底）
+            await voice_close_calls_on_text(_voice_effective_session_id(session_id))
+
     log_rss("请求开始 ")
 
     # ---------- 入口段计时 ----------
@@ -5367,6 +5817,7 @@ async def chat_completions(request: Request):
                 msg = db_row_to_message(m)
                 msg['created_at'] = m.get('created_at')
                 msg['id'] = m.get('id')
+                msg['_voice'] = _voice_call_id_from_meta(m.get('metadata'))
                 db_msgs.append(msg)
             _ent_log(f"转换消息{len(db_msgs)}条")
         except Exception as e:
@@ -5652,6 +6103,7 @@ async def chat_completions(request: Request):
                         msg = db_row_to_message(m)
                         msg['created_at'] = m.get('created_at')
                         msg['id'] = m.get('id')
+                        msg['_voice'] = _voice_call_id_from_meta(m.get('metadata'))
                         db_msgs.append(msg)
                     client_new_msgs = [m for m in client_new_msgs if m.get("role") != "tool"]
                 except Exception as e:
@@ -5725,6 +6177,8 @@ async def chat_completions(request: Request):
             client_increment = [last_user_msg] if last_user_msg else []
 
         all_msgs = db_msgs + client_increment
+        # 通话边界加「电话开始/结束」提示（只在组装时拼，不存库）
+        all_msgs = await _voice_prepare_messages(all_msgs, current_call_id=voice_call_id)
         # Do not repair the entire DB history here. Only the final messages that actually enter
         # the upstream request are repaired below.
         all_msgs = _normalize_tool_chains_by_id(all_msgs)
@@ -5740,6 +6194,9 @@ async def chat_completions(request: Request):
             session_id, all_msgs, partition_base_prompt, user_message, active_history_only=True,
             state=partition_state,
         )
+        for _vm in messages:
+            if isinstance(_vm, dict):
+                _vm.pop("_voice", None)
         _ent_log("组装分区消息")
         messages = trim_old_status_blocks(messages, session_id=session_id)
         messages = _repair_tool_call_ids_by_adjacency(messages, session_id=session_id, reason="final_messages")
@@ -5752,9 +6209,15 @@ async def chat_completions(request: Request):
         _ent_log("注入记忆宫殿(含记忆检索)")
         await finalize_context_template(messages)
         _ent_log("套上下文模板")
+        if voice_call_id:
+            # 打电话规则放在最后，前面的人设和历史仍能命中前缀缓存
+            messages.append({"role": "system", "content": _VOICE_CALL_RULES})
         body["messages"] = messages
     
     else:
+        if voice_call_id:
+            messages = await _voice_build_nonpartition_messages(session_id, messages[-1])
+            body["messages"] = messages
         # 非分区模式：对 system 消息做变量替换（与分区模式一致）
         non_partition_has_explicit_memory_palace = False
         for m in messages:
@@ -5785,6 +6248,8 @@ async def chat_completions(request: Request):
         _ent_log("注入记忆宫殿(非分区)")
         await finalize_context_template(messages)
         _ent_log("套上下文模板(非分区)")
+        if voice_call_id:
+            messages.append({"role": "system", "content": _VOICE_CALL_RULES})
 
         # 非分区模式下也要兜一下工具轮次：
         # Operit 有时会把原始 user 又贴到末尾，导致上游把它当成新问题，
@@ -5875,7 +6340,7 @@ async def chat_completions(request: Request):
     
     if is_stream:
         return StreamingResponse(
-            stream_and_capture(headers, body, session_id, user_message, model, original_messages, skip_conversation_log, tool_messages, is_auto_trigger),
+            stream_and_capture(headers, body, session_id, user_message, model, original_messages, skip_conversation_log, tool_messages, is_auto_trigger, voice_call_id=voice_call_id),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -6045,7 +6510,8 @@ async def chat_completions(request: Request):
                         process_memories_background(session_id, user_message, assistant_msg, model, 
                                                     context_messages=original_messages, skip_conversation_log=(skip_conversation_log or sync_saved_tool_call),
                                                     tool_messages=tool_messages, assistant_tool_calls=assistant_tool_calls,
-                                                    assistant_reasoning=assistant_reasoning, is_auto_trigger=is_auto_trigger)
+                                                    assistant_reasoning=assistant_reasoning, is_auto_trigger=is_auto_trigger,
+                                        voice_call_id=voice_call_id)
                     )
                 
                 return JSONResponse(status_code=200, content=resp_data)
@@ -6072,7 +6538,7 @@ async def chat_completions(request: Request):
                 return JSONResponse(status_code=response.status_code, content=error_content)
 
 
-async def stream_and_capture(headers: dict, body: dict, session_id: str, user_message: str, model: str, original_messages: list = None, skip_conversation_log: bool = False, tool_messages: list = None, is_auto_trigger: bool = False):
+async def stream_and_capture(headers: dict, body: dict, session_id: str, user_message: str, model: str, original_messages: list = None, skip_conversation_log: bool = False, tool_messages: list = None, is_auto_trigger: bool = False, voice_call_id: str = ""):
     """流式响应 + 捕获完整回复（原始字节透传，确保SSE格式和thinking数据完整）"""
     full_response = []
     full_reasoning = []
@@ -6286,7 +6752,8 @@ async def stream_and_capture(headers: dict, body: dict, session_id: str, user_me
             process_memories_background(session_id, user_message, assistant_msg, model, 
                                         context_messages=original_messages, skip_conversation_log=(skip_conversation_log or sync_saved_tool_call),
                                         tool_messages=tool_messages, assistant_tool_calls=assistant_tool_calls,
-                                        assistant_reasoning=assistant_reasoning, is_auto_trigger=is_auto_trigger)
+                                        assistant_reasoning=assistant_reasoning, is_auto_trigger=is_auto_trigger,
+                                        voice_call_id=voice_call_id)
         )
 
 

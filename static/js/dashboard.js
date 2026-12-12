@@ -1507,6 +1507,14 @@ async function importSelectedConvMemoryPreview() {
             '条，摘除便利贴' + (d.unpinned || 0) + '条，标记' + (d.marked || 0) + '条。';
         setConvPlainMessage(p, msg, {style:'color:var(--success);padding:12px;'});
         _convMemoryPalacePreviewItems = [];
+        // 成功提示显示 5 秒后收起面板；期间开始了新的提取（面板内容变了）就不收
+        const doneToken = (p._convMpDoneToken = (p._convMpDoneToken || 0) + 1);
+        setTimeout(() => {
+            if (p._convMpDoneToken === doneToken && p.textContent === msg) {
+                p.style.display = 'none';
+                p.textContent = '';
+            }
+        }, 5000);
         try { loadConversationList(convCurrentPage); } catch(_e) {}
         try { loadMemoryPalace(); } catch(_e) {}
     } catch(e) {

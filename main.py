@@ -10717,7 +10717,7 @@ async def preview_event_box_checkup(character_id: str = "default") -> dict:
         ob["status"] = "ok" if touched else "unchanged"
     return {
         "status": "ok",
-        "reason": str(plan.get("reason") or "").strip()[:600],
+        "reason": str(plan.get("reason") or "").strip()[:4000],
         "warnings": norm["warnings"],
         "single_candidates": len(loose_nodes),
         "boxes": out_boxes,

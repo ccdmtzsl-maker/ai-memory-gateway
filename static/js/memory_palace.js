@@ -615,7 +615,7 @@ function renderEventBoxCheckupPreview() {
         return;
     }
     html += '<p style="color:var(--text-muted);font-size:13px;margin:0 0 10px;">每一处挪动都能单独取消勾选，盒名可以直接改。这批盒子执行后都会记为已检查（包括没勾的），成员变化前不会再被挑中。移出了已归档记忆的盒子会自动重写总结。</p>';
-    if (data.reason) html += '<div style="font-size:13px;margin-bottom:6px;">' + mpEsc(data.reason) + '</div>';
+    if (data.reason) html += '<div style="font-size:13px;margin-bottom:6px;white-space:pre-wrap;line-height:1.7;">' + mpEsc(data.reason) + '</div>';
     (data.warnings || []).forEach(w => { html += '<div style="font-size:12px;color:#b45309;margin-top:2px;">⚠ ' + mpEsc(w) + '</div>'; });
 
     (data.boxes || []).forEach((bx, i) => {

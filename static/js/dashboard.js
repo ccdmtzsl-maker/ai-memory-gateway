@@ -2033,7 +2033,7 @@ const _SETTINGS_FIELDS = {
     int: ['STATUS_TRIM_KEEP', 'MEMORY_PALACE_DEFAULT_LIMIT', 'MEMORY_PALACE_INJECTION_DEPTH', 'CACHE_PARTITION_X', 'CACHE_PARTITION_B_LIMIT', 'CACHE_PARTITION_EXTRACT_LIMIT', 'CACHE_PARTITION_WINDOW', 'EMBEDDING_DIM'],
     float: [],
     optionalFloat: ['CHAT_TEMPERATURE'],
-    bool: ['STATUS_TRIM_ENABLED', 'MEMORY_ENABLED', 'KEYWORD_CONTEXT_ENABLED', 'CONTEXT_TEMPLATE_ENABLED', 'SPARSE_TIMESTAMP_ENABLED', 'CACHE_PARTITION_ENABLED', 'CACHE_PARTITION_KEEP_A_TOOLS', 'TOOL_CHAIN_DEBUG', 'FORCE_STREAM', 'PERF_DIAGNOSTIC_ENABLED', 'RESPONSE_TRANSFORM_ENABLED'],
+    bool: ['STATUS_TRIM_ENABLED', 'MEMORY_ENABLED', 'KEYWORD_CONTEXT_ENABLED', 'CONTEXT_TEMPLATE_ENABLED', 'SPARSE_TIMESTAMP_ENABLED', 'FULL_TIMESTAMP_ENABLED', 'CACHE_PARTITION_ENABLED', 'CACHE_PARTITION_KEEP_A_TOOLS', 'TOOL_CHAIN_DEBUG', 'FORCE_STREAM', 'PERF_DIAGNOSTIC_ENABLED', 'RESPONSE_TRANSFORM_ENABLED'],
     range: [],
     text: ['systemPrompt', 'dailyImpressionPrompt', 'RESPONSE_TRANSFORM_RULES', 'CONTEXT_TEMPLATE', 'MEMORY_PALACE_SKIP_PHRASES', 'STATUS_TRIM_PATTERNS'],
 };
@@ -2059,6 +2059,20 @@ function _syncSettingsSubpanels() {
     });
 }
 document.addEventListener('DOMContentLoaded', _syncSettingsSubpanels);
+
+// 稀疏时间戳 / 完整时间戳互斥：勾上一个就取消另一个
+function _bindTimestampExclusive() {
+    const sparse = document.getElementById('set-SPARSE_TIMESTAMP_ENABLED');
+    const full = document.getElementById('set-FULL_TIMESTAMP_ENABLED');
+    if (!sparse || !full) return;
+    if (sparse.dataset.tsBound !== '1') {
+        sparse.addEventListener('change', () => { if (sparse.checked) full.checked = false; });
+        full.addEventListener('change', () => { if (full.checked) sparse.checked = false; });
+        sparse.dataset.tsBound = '1';
+        full.dataset.tsBound = '1';
+    }
+}
+document.addEventListener('DOMContentLoaded', _bindTimestampExclusive);
 
 // 触发模式联动：time模式才显示时间窗口字段
 function _togglePartitionWindow(trigger) {
@@ -2230,6 +2244,7 @@ async function loadSettings() {
             if (el) el.checked = !!s[k];
         });
         _syncSettingsSubpanels();
+        _bindTimestampExclusive();
         // 滑块
         _SETTINGS_FIELDS.range.forEach(k => {
             const el = document.getElementById('set-' + k);

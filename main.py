@@ -108,6 +108,8 @@ from timestamps import (
     _split_timestamp_prefix,
     _to_local_dt,
     stamp_current_message,
+    stamp_current_message_compact,
+    strip_timestamp_prefixes,
 )
 from text_and_impression import (
     _clean_current_user_content_preserve_multimodal,
@@ -169,6 +171,7 @@ CACHE_PARTITION_TRIGGER = os.getenv("CACHE_PARTITION_TRIGGER", "rounds")  # roun
 CACHE_PARTITION_WINDOW = int(os.getenv("CACHE_PARTITION_WINDOW", "30"))  # 时间窗口（分钟），仅 trigger=time 时生效
 CACHE_PARTITION_KEEP_A_TOOLS = os.getenv("CACHE_PARTITION_KEEP_A_TOOLS", "false").lower() == "true"  # A区是否保留tool/tool_calls
 SPARSE_TIMESTAMP_ENABLED = os.getenv("SPARSE_TIMESTAMP_ENABLED", "false").lower() == "true"  # A区无附件消息按间隔稀疏打时间戳
+FULL_TIMESTAMP_ENABLED = os.getenv("FULL_TIMESTAMP_ENABLED", "false").lower() == "true"  # 完整时间戳：每条 user 消息都打紧凑戳（与稀疏时间戳互斥）
 PARTITION_SESSION_ID = os.getenv("PARTITION_SESSION_ID", "")
 # 语音通话：几轮电话折算成 1 轮打字（自动总结/轮转计数用）。1 = 不打折。
 VOICE_ROUNDS_PER_TEXT_ROUND = max(1, int(os.getenv("VOICE_ROUNDS_PER_TEXT_ROUND", "3") or 3))
@@ -590,6 +593,47 @@ async def get_runtime_sparse_timestamp_enabled() -> bool:
         print(f"[sparse_timestamp] 读取 SPARSE_TIMESTAMP_ENABLED 失败，回退运行时变量: {e}")
     return bool(SPARSE_TIMESTAMP_ENABLED)
 
+async def get_runtime_full_timestamp_enabled() -> bool:
+    """完整时间戳开关：优先读设置页配置。"""
+    try:
+        db_value = await get_gateway_config("FULL_TIMESTAMP_ENABLED", None)
+        if db_value is not None and str(db_value).strip() != "":
+            return _parse_bool(db_value, FULL_TIMESTAMP_ENABLED)
+    except Exception as e:
+        print(f"[full_timestamp] 读取 FULL_TIMESTAMP_ENABLED 失败，回退运行时变量: {e}")
+    return bool(FULL_TIMESTAMP_ENABLED)
+
+
+def _resolve_timestamp_flags(data: dict, existing: dict) -> list:
+    """稀疏时间戳 / 完整时间戳互斥：两个都为真时保留本次刚打开的那个。
+
+    返回被强制关闭的 key 列表（调用方记入 skipped）。
+    """
+    if not isinstance(data, dict):
+        return []
+    if "SPARSE_TIMESTAMP_ENABLED" not in data and "FULL_TIMESTAMP_ENABLED" not in data:
+        return []
+    sp_was = _parse_bool(existing.get("SPARSE_TIMESTAMP_ENABLED", SPARSE_TIMESTAMP_ENABLED))
+    fu_was = _parse_bool(existing.get("FULL_TIMESTAMP_ENABLED", FULL_TIMESTAMP_ENABLED))
+    sp_new = _parse_bool(data.get("SPARSE_TIMESTAMP_ENABLED", sp_was))
+    fu_new = _parse_bool(data.get("FULL_TIMESTAMP_ENABLED", fu_was))
+    if not (sp_new and fu_new):
+        return []
+    if fu_new and not fu_was:
+        data["SPARSE_TIMESTAMP_ENABLED"] = False
+        return ["SPARSE_TIMESTAMP_ENABLED"]
+    data["FULL_TIMESTAMP_ENABLED"] = False
+    return ["FULL_TIMESTAMP_ENABLED"]
+
+
+async def get_runtime_timestamp_mode() -> str:
+    """时间戳模式：sparse（稀疏）/ full（完整）/ off（不带时间戳）。两者互斥，稀疏优先。"""
+    if await get_runtime_sparse_timestamp_enabled():
+        return "sparse"
+    if await get_runtime_full_timestamp_enabled():
+        return "full"
+    return "off"
+
 async def get_runtime_context_template() -> str:
     """上下文模板内容：优先读设置页配置。"""
     try:
@@ -697,6 +741,7 @@ async def lifespan(app: FastAPI):
             "CONTEXT_TEMPLATE_ENABLED": lambda v: _parse_bool(v),
             "CONTEXT_TEMPLATE": str,
             "SPARSE_TIMESTAMP_ENABLED": lambda v: _parse_bool(v),
+            "FULL_TIMESTAMP_ENABLED": lambda v: _parse_bool(v),
                     }
                     _RESTORE_DB = {
                         "EMBEDDING_API_KEY": str, "EMBEDDING_BASE_URL": str,
@@ -4911,18 +4956,19 @@ async def build_partitioned_messages(
         if cleaned_a[j].get('role') != 'tool' and _apply_breakpoint(cleaned_a[j]):
             break
     
-    _sparse_ts = await get_runtime_sparse_timestamp_enabled()
+    _ts_mode = await get_runtime_timestamp_mode()
+    _sparse_ts = (_ts_mode == "sparse")
     # A 区和 B 区连着打戳：B 区是更靠后的历史，之前它固定走密集模式，
     # 所以「距上次对话约 N 小时」这行永远出不来——而长间隔基本都落在这一段。
     # 用 _ts_state 把 A 区末尾的时间接到 B 区开头，间隔才算得出来。
     cleaned_a, _ts_state = _prepend_timestamp_to_user_messages(
-        cleaned_a, sparse=_sparse_ts, return_state=True)
+        cleaned_a, sparse=_sparse_ts, mode=_ts_mode, return_state=True)
     for m in cleaned_a:
         result.append(m)
     
     # B区：先构建去掉created_at的副本，再从末尾往前打BP
     b_cleaned, _ts_state = _prepend_timestamp_to_user_messages(
-        b_msgs, sparse=_sparse_ts, state=_ts_state, return_state=True)
+        b_msgs, sparse=_sparse_ts, mode=_ts_mode, state=_ts_state, return_state=True)
     
     for j in range(len(b_cleaned) - 1, -1, -1):
         if b_cleaned[j].get('role') != 'tool' and _apply_breakpoint(b_cleaned[j]):
@@ -4943,6 +4989,9 @@ async def build_partitioned_messages(
             _prev_dt = (_ts_state or {}).get("prev_dt") or _last_message_dt(a_msgs, b_msgs)
             current_content = stamp_current_message(
                 current_content, _prev_dt, anchor_dt=(_ts_state or {}).get("anchor_dt"))
+        elif _ts_mode == "full":
+            current_content = stamp_current_message_compact(
+                current_content, _last_message_dt(a_msgs, b_msgs))
         keyword_context_text = await build_keyword_context_text(_kw_content)
         if await get_runtime_context_template_enabled():
             # 模板模式：占位 system 放在当前 user 消息之前，记忆宫殿注入后统一渲染成一条
@@ -4985,9 +5034,10 @@ async def _build_basic_cached(
             "content": [{"type": "text", "text": base_prompt, "cache_control": {"type": "ephemeral"}}]
         })
     
-    _sparse_ts = await get_runtime_sparse_timestamp_enabled()
+    _ts_mode = await get_runtime_timestamp_mode()
+    _sparse_ts = (_ts_mode == "sparse")
     h_cleaned, _ts_state = _prepend_timestamp_to_user_messages(
-        history, sparse=_sparse_ts, return_state=True)
+        history, sparse=_sparse_ts, mode=_ts_mode, return_state=True)
     
     # 从末尾往前找第一条非tool消息打BP
     for j in range(len(h_cleaned) - 1, -1, -1):
@@ -5008,6 +5058,9 @@ async def _build_basic_cached(
             _prev_dt = (_ts_state or {}).get("prev_dt") or _last_message_dt(history)
             current_content = stamp_current_message(
                 current_content, _prev_dt, anchor_dt=(_ts_state or {}).get("anchor_dt"))
+        elif _ts_mode == "full":
+            current_content = stamp_current_message_compact(
+                current_content, _last_message_dt(history))
         keyword_context_text = await build_keyword_context_text(_kw_content)
         if await get_runtime_context_template_enabled():
             # 模板模式：占位 system 放在当前 user 消息之前，记忆宫殿注入后统一渲染成一条
@@ -6278,6 +6331,15 @@ async def chat_completions(request: Request):
         
         body["messages"] = upstream_messages
     
+    # ---------- 时间戳：稀疏/完整都关时不带任何时间戳 ----------
+    if await get_runtime_timestamp_mode() == "off":
+        try:
+            _stripped = strip_timestamp_prefixes(body.get("messages") or [])
+            if _stripped:
+                print(f"🕐 时间戳已关闭，剥离 {_stripped} 条消息的时间戳前缀")
+        except Exception as _e:
+            print(f"⚠️ 剥离时间戳前缀失败: {_e}")
+
     # ---------- 模型处理 ----------
     model = body.get("model", DEFAULT_MODEL)
     if not model:
@@ -13243,6 +13305,7 @@ async def get_settings():
             "CONTEXT_TEMPLATE_ENABLED": _parse_bool(db.get("CONTEXT_TEMPLATE_ENABLED"), CONTEXT_TEMPLATE_ENABLED),
             "CONTEXT_TEMPLATE": db.get("CONTEXT_TEMPLATE") or str(CONTEXT_TEMPLATE or DEFAULT_CONTEXT_TEMPLATE),
             "SPARSE_TIMESTAMP_ENABLED": _parse_bool(db.get("SPARSE_TIMESTAMP_ENABLED"), SPARSE_TIMESTAMP_ENABLED),
+            "FULL_TIMESTAMP_ENABLED": _parse_bool(db.get("FULL_TIMESTAMP_ENABLED"), FULL_TIMESTAMP_ENABLED),
 
             # System Prompt
             "systemPrompt": db.get("systemPrompt") or _DEFAULT_SYSTEM_PROMPT or "",
@@ -13399,6 +13462,7 @@ async def save_settings(request: Request):
             "CONTEXT_TEMPLATE_ENABLED": lambda v: _parse_bool(v),
             "CONTEXT_TEMPLATE": str,
             "SPARSE_TIMESTAMP_ENABLED": lambda v: _parse_bool(v),
+            "FULL_TIMESTAMP_ENABLED": lambda v: _parse_bool(v),
         }
 
         # database.py 全局变量映射（开源版用 EMBEDDING_API_KEY + EMBEDDING_BASE_URL）
@@ -13414,6 +13478,10 @@ async def save_settings(request: Request):
 
         # 打码字段
         _MASKED_KEYS = {"API_KEY", "EMBEDDING_API_KEY", "MEMORY_API_KEY"}
+
+        # 稀疏时间戳 / 完整时间戳互斥：两个都开时只保留本次刚打开的那个
+        for _excl in _resolve_timestamp_flags(data, existing):
+            skipped.append(_excl + "(互斥，已关闭)")
 
         for key, value in data.items():
             # --- 打码字段特殊处理 ---

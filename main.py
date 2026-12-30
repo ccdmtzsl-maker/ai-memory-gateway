@@ -2125,7 +2125,7 @@ def format_memory_palace_event_box_item(row: dict) -> str:
             lines.append(f"  同一事件共 {len(live_nodes)} 条片段：")
         for node in live_to_show:
             lines.append(_memory_palace_indent(_memory_palace_format_node_line(node)))
-    else:
+    elif not summary_node:
         content = str(row.get("content") or "").strip()
         if content:
             lines.append(_memory_palace_indent(_memory_palace_format_node_line(row)))
@@ -3247,14 +3247,14 @@ def render_context_template(template: str, blocks: dict) -> str:
     return out.strip()
 
 def insert_context_blocks_holder(messages: list, blocks: dict) -> bool:
-    """在最后一条 user 消息后面插入承载上下文块的占位 system 消息。"""
+    """在最后一条 user 消息之前插入承载上下文块的占位 system 消息。"""
     if not isinstance(messages, list):
         return False
     insert_at = len(messages)
     for idx in range(len(messages) - 1, -1, -1):
         msg = messages[idx]
         if isinstance(msg, dict) and msg.get("role") == "user":
-            insert_at = idx + 1
+            insert_at = idx
             break
     messages.insert(insert_at, {
         "role": "system",
@@ -4937,11 +4937,9 @@ async def build_partitioned_messages(
             _prev_dt = (_ts_state or {}).get("prev_dt") or _last_message_dt(a_msgs, b_msgs)
             current_content = stamp_current_message(
                 current_content, _prev_dt, anchor_dt=(_ts_state or {}).get("anchor_dt"))
-        result.append({"role": "user", "content": current_content})
-
         keyword_context_text = await build_keyword_context_text(_kw_content)
         if await get_runtime_context_template_enabled():
-            # 模板模式：塞一个占位 system，记忆宫殿注入后统一渲染成一条
+            # 模板模式：在最新一条 user 消息之前塞一个占位 system，记忆宫殿注入后统一渲染成一条
             result.append({
                 "role": "system",
                 "content": "",
@@ -4950,7 +4948,9 @@ async def build_partitioned_messages(
                     "keyword": keyword_context_text,
                 },
             })
+            result.append({"role": "user", "content": current_content})
         else:
+            result.append({"role": "user", "content": current_content})
             # 环境/插件上下文后置为轻量 system 消息，避免原始注入污染用户正文。
             if env_text:
                 result.append({"role": "system", "content": env_text})
@@ -5002,11 +5002,9 @@ async def _build_basic_cached(
             _prev_dt = (_ts_state or {}).get("prev_dt") or _last_message_dt(history)
             current_content = stamp_current_message(
                 current_content, _prev_dt, anchor_dt=(_ts_state or {}).get("anchor_dt"))
-        result.append({"role": "user", "content": current_content})
-
         keyword_context_text = await build_keyword_context_text(_kw_content)
         if await get_runtime_context_template_enabled():
-            # 模板模式：塞一个占位 system，记忆宫殿注入后统一渲染成一条
+            # 模板模式：在最新一条 user 消息之前塞一个占位 system，记忆宫殿注入后统一渲染成一条
             result.append({
                 "role": "system",
                 "content": "",
@@ -5015,7 +5013,9 @@ async def _build_basic_cached(
                     "keyword": keyword_context_text,
                 },
             })
+            result.append({"role": "user", "content": current_content})
         else:
+            result.append({"role": "user", "content": current_content})
             # 环境/插件上下文后置为轻量 system 消息，避免原始注入污染用户正文。
             if env_text:
                 result.append({"role": "system", "content": env_text})

@@ -344,17 +344,22 @@ def stamp_current_message(content, prev_dt, anchor_dt=None):
 
 
 def _prepend_timestamp_to_user_messages(messages: list, sparse: bool = False,
-                                        state: dict = None, return_state: bool = False):
+                                        state: dict = None, return_state: bool = False,
+                                        mode: str = None):
     """给历史消息加时间戳。
 
-    sparse=False（默认，兼容旧行为）：只给 user 消息打紧凑戳，每条都打。
-    sparse=True：按 _sparse_stamp_lines 的规则稀疏打戳，user/assistant 都参与；
-      标记与正文之间空一行；tool 不打戳但参与间隔计算。
-      附件时间戳只认 user 消息（assistant 学着输出的 [18:00] 不当附件处理）。
+    mode（推荐显式传）：
+      - "sparse"：按 _sparse_stamp_lines 的规则稀疏打戳，user/assistant 都参与；
+        标记与正文之间空一行；tool 不打戳但参与间隔计算。
+        附件时间戳只认 user 消息（assistant 学着输出的 [18:00] 不当附件处理）。
+      - "full"：只给 user 消息打紧凑戳 [HH:MM]（跨天 [MM-DD HH:MM]），每条都打。
+      - "off"：不加任何时间戳。
+    sparse 参数为兼容旧调用保留：未传 mode 时 sparse=True → "sparse"，否则 → "full"。
 
     state / return_state：分区模式分两次调用（A 区、B 区），中间状态必须接上，
     否则 B 区首条会被当成整段对话的第一条，A→B 之间的间隔也算不出来。
     """
+    mode = mode or ("sparse" if sparse else "full")
     st = dict(state or {})
     stamped = []
     for msg in messages:
@@ -362,7 +367,18 @@ def _prepend_timestamp_to_user_messages(messages: list, sparse: bool = False,
         role = m.get("role")
         local_dt = _to_local_dt(m.get("created_at"))
 
-        if not sparse:
+        if mode == "sparse":
+            if role in ("user", "assistant") and local_dt:
+                attach_inner, body = (None, m.get("content"))
+                if role == "user":
+                    attach_inner, body = _split_timestamp_prefix(m.get("content"))
+                lines = _sparse_stamp_lines(local_dt, st, attach_inner)
+                if lines:
+                    m["content"] = _prepend_text_to_content(body, "\n".join(lines) + "\n\n")
+            elif local_dt:
+                # tool 等其他 role 不打戳，但参与间隔计算
+                st["prev_dt"] = local_dt
+        elif mode == "full":
             if role == "user" and local_dt:
                 show_date = st.get("last_date") != local_dt.date()
                 stamp = (f"[{local_dt.strftime('%m-%d %H:%M')}]" if show_date
@@ -370,16 +386,7 @@ def _prepend_timestamp_to_user_messages(messages: list, sparse: bool = False,
                 if not _content_has_timestamp_prefix(m.get("content")):
                     m["content"] = _prepend_text_to_content(m.get("content"), stamp)
                 st["last_date"] = local_dt.date()
-        elif role in ("user", "assistant") and local_dt:
-            attach_inner, body = (None, m.get("content"))
-            if role == "user":
-                attach_inner, body = _split_timestamp_prefix(m.get("content"))
-            lines = _sparse_stamp_lines(local_dt, st, attach_inner)
-            if lines:
-                m["content"] = _prepend_text_to_content(body, "\n".join(lines) + "\n\n")
-        elif local_dt:
-            # tool 等其他 role 不打戳，但参与间隔计算
-            st["prev_dt"] = local_dt
+        # mode == "off"：不加任何时间戳
 
         m.pop("id", None)
         m.pop("created_at", None)
@@ -387,3 +394,32 @@ def _prepend_timestamp_to_user_messages(messages: list, sparse: bool = False,
     if return_state:
         return stamped, st
     return stamped
+
+
+def stamp_current_message_compact(content, prev_dt=None):
+    """完整时间戳模式：给当前轮 user 消息打紧凑戳 [HH:MM]（跨天带日期）。
+
+    正文开头已有时间戳前缀（Operit 附件或旧数据）时保持原样。
+    """
+    if _content_has_timestamp_prefix(content):
+        return content
+    now_local = datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_HOURS)
+    show_date = prev_dt is None or prev_dt.date() != now_local.date()
+    stamp = (f"[{now_local.strftime('%m-%d %H:%M')}]" if show_date
+             else f"[{now_local.strftime('%H:%M')}]")
+    return _prepend_text_to_content(content, stamp)
+
+
+def strip_timestamp_prefixes(messages: list) -> int:
+    """关闭时间戳时用：去掉消息正文开头的紧凑时间戳前缀 [MM-DD HH:MM] / [HH:MM]。"""
+    stripped = 0
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") not in ("user", "assistant"):
+            continue
+        inner, body = _split_timestamp_prefix(m.get("content"))
+        if inner is not None:
+            m["content"] = body
+            stripped += 1
+    return stripped
